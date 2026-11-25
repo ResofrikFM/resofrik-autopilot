@@ -629,7 +629,8 @@ async function liveCheck(env, settings, now) {
 // the last one as the replay. We read the channel's public /live page (no API
 // key, no cost) and keep the answer for a minute.
 // ---------------------------------------------------------------------------
-const YT_HANDLE_DEFAULT = "resofrikfm9052";
+const YT_HANDLE_DEFAULT = "resofrikfm";
+const YT_CHANNEL_ID = "UCWYHOKH0E21LM12g7INnPYg"; // never changes, unlike the @handle
 function ytText(s) {
   return String(s || "").replace(/&amp;/g, "&").replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">");
 }
@@ -640,7 +641,8 @@ async function youtubeLive(env, settings) {
   if (cached && cached.at && Date.now() - cached.at < 60000) return cached;
   const out = { at: Date.now(), live: false, id: "", title: "", start: null };
   try {
-    const r = await xfetch(`https://www.youtube.com/@${encodeURIComponent(handle)}/live`, {
+    const chan = String(lv.youtubeChannelId || YT_CHANNEL_ID).trim();
+    const r = await xfetch(chan ? `https://www.youtube.com/channel/${encodeURIComponent(chan)}/live` : `https://www.youtube.com/@${encodeURIComponent(handle)}/live`, {
       headers: { "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "accept-language": "en-US,en;q=0.9", cookie: "CONSENT=YES+1; SOCS=CAI" },
     });
     const h = await r.text();
