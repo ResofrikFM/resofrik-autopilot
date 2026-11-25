@@ -669,6 +669,21 @@ async function publicLiveYouTube(env, settings) {
   const y = await youtubeLive(env, settings);
   const st = await kvJson(env, "yt:state", {});
   const fallback = lv.title || settings.station.name;
+  // Scheduled shows published as normal YouTube uploads (OnlySocial can't go live): play them on the Live page at their time
+  const SHOWS_DEFAULT = [
+    { id: "TpWftoT4Au8", start: "2026-11-25T00:00:00Z", minutes: 150, title: "Jeweled Justice: the full interview on All These Things" },
+  ];
+  const shows = [...(Array.isArray(lv.shows) ? lv.shows : []), ...SHOWS_DEFAULT].filter((s) => s && s.id && s.start);
+  const nowMs = Date.now();
+  const onNow = shows.find((s) => { const a = Date.parse(s.start); return nowMs >= a && nowMs < a + (s.minutes || 90) * 60000; });
+  if (!(y.live && y.id) && onNow) {
+    return { configured: true, source: "youtube", live: true, since: Date.parse(onNow.start), title: onNow.title || fallback,
+      player: `https://www.youtube.com/embed/${onNow.id}`, replay: "", replayPoster: "", replayTitle: "", endedAt: null, next: null };
+  }
+  const lastShow = shows.filter((s) => Date.parse(s.start) <= nowMs).sort((a, b) => Date.parse(b.start) - Date.parse(a.start))[0];
+  if (lastShow && (!st.id || Date.parse(lastShow.start) > (st.endedAt ? new Date(st.endedAt).getTime() : 0))) {
+    st.id = lastShow.id; st.title = lastShow.title || ""; st.endedAt = Date.parse(lastShow.start) + (lastShow.minutes || 90) * 60000;
+  }
   const upcoming = !y.live && y.id && y.start && y.start > Date.now() - 600000;
   return {
     configured: true,
