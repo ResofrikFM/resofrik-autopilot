@@ -674,6 +674,7 @@ async function publicLiveYouTube(env, settings) {
   // Scheduled shows published as normal YouTube uploads (OnlySocial can't go live): play them on the Live page at their time
   const SHOWS_DEFAULT = [
     { id: "TpWftoT4Au8", start: "2026-11-25T00:00:00Z", minutes: 150, title: "Jeweled Justice: the full interview on All These Things" },
+    { id: "WnIkpZPpv2k", start: "2026-11-29T23:00:00Z", minutes: 75, title: "Nigeria-USA Chamber of Commerce: the Dec 11–12 summit and reception" },
   ];
   const shows = [...(Array.isArray(lv.shows) ? lv.shows : []), ...SHOWS_DEFAULT].filter((s) => s && s.id && s.start);
   const nowMs = Date.now();
