@@ -26,5 +26,10 @@ database_id = "fe565770-7278-410c-a69f-8b1e55505be5"
 binding = "MEDIA"
 bucket_name = "resofrik-media"
 
+# Website forms are emailed to the station (Email Routing must stay on for resofrikfm.com)
+[[send_email]]
+name = "SEND_EMAIL"
+destination_address = "resofrikfm@gmail.com"
+
 [observability]
 enabled = true

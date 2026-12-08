@@ -1,3 +1,4 @@
+import { EmailMessage } from "cloudflare:email";
 /*
  * Resofrik FM Autopilot 2 — "a 360-degree team in an app"
  * For The Rare Breed.
@@ -2435,6 +2436,98 @@ async function podcastFeedCheck(url) {
     return { ok: false, note: "Couldn't read the feed" };
   }
 }
+// ---------------------------------------------------------------------------
+// Website forms (music submissions, live questions, contact, etc.).
+// Saved in KV, song files in R2 (private), and emailed to the station via Email Routing.
+// ---------------------------------------------------------------------------
+const FORM_LABELS = { submit: "Music submission", livequestion: "Live show question", contact: "Contact message", newsletter: "Newsletter sign-up", apply: "Season application", sponsor: "Media kit request", psa: "Community announcement", shoutout: "Shout-out or request" };
+const AUDIO_EXT = /\.(mp3|wav|m4a|aac|flac|ogg|aif|aiff)$/i;
+function b64utf8(s) {
+  const b = new TextEncoder().encode(String(s));
+  let out = "";
+  for (let i = 0; i < b.length; i += 0x8000) out += String.fromCharCode(...b.subarray(i, i + 0x8000));
+  return btoa(out);
+}
+async function emailStation(env, subject, text, replyTo) {
+  if (!env.SEND_EMAIL) return false;
+  const from = env.FORM_FROM || "forms@resofrikfm.com";
+  const to = env.FORM_TO || "resofrikfm@gmail.com";
+  const head = [
+    "From: Resofrik FM website <" + from + ">",
+    "To: " + to,
+    "Subject: =?UTF-8?B?" + b64utf8(subject.slice(0, 180)) + "?=",
+    "Date: " + new Date().toUTCString(),
+    "Message-ID: <" + newId() + "@resofrikfm.com>",
+    "MIME-Version: 1.0",
+    "Content-Type: text/plain; charset=UTF-8",
+    "Content-Transfer-Encoding: base64",
+  ];
+  if (replyTo && /^[^@\s<>",]+@[^@\s<>",]+\.[^@\s<>",]+$/.test(replyTo)) head.splice(2, 0, "Reply-To: " + replyTo);
+  const raw = head.join("\r\n") + "\r\n\r\n" + b64utf8(text).replace(/.{76}/g, "$&\r\n") + "\r\n";
+  try {
+    await env.SEND_EMAIL.send(new EmailMessage(from, to, raw));
+    return true;
+  } catch (e) {
+    console.log("form email failed", String(e && e.message || e));
+    return false;
+  }
+}
+async function formSubmit(request, env) {
+  let f;
+  try {
+    f = await request.formData();
+  } catch {
+    return json({ ok: false, error: "Please fill in the form." }, 400, CORS);
+  }
+  if (String(f.get("website") || "")) return json({ ok: true, message: "Thank you!" }, 200, CORS);
+  const kind = String(f.get("form") || "contact").replace(/[^a-z]/g, "").slice(0, 20) || "contact";
+  const fields = {};
+  let file = null;
+  for (const [k, v] of f.entries()) {
+    if (k === "form" || k === "website" || k.startsWith("_")) continue;
+    if (v && typeof v === "object") { if (v.size && !file) file = v; continue; }
+    const s = String(v).trim().slice(0, 4000);
+    if (s) fields[k.slice(0, 40)] = s;
+  }
+  const email = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(fields.email || "") ? fields.email : "";
+  if (!Object.keys(fields).length && !file) return json({ ok: false, error: "Please fill in the form." }, 400, CORS);
+  if (kind === "submit" && !fields.link && !file) return json({ ok: false, error: "Please add a link to your music or upload the song file." }, 400, CORS);
+  const sub = { id: newId(), created: Date.now(), kind, status: "new", fields };
+  if (file) {
+    if (!env.MEDIA) return json({ ok: false, error: "File uploads aren't open yet. Please add a link to your music instead." }, 400, CORS);
+    if (!(/^audio\//.test(file.type || "") || AUDIO_EXT.test(file.name || ""))) return json({ ok: false, error: "Please upload an audio file (MP3, WAV, M4A, FLAC or AAC)." }, 400, CORS);
+    if (file.size > 60e6) return json({ ok: false, error: "That file is over 60 MB. Please send an MP3 or add a Dropbox or Google Drive link instead." }, 400, CORS);
+    const name = cleanName(file.name, "track.mp3");
+    const key = "submissions/" + sub.id + "-" + name;
+    await env.MEDIA.put(key, file, {
+      httpMetadata: { contentType: file.type || "audio/mpeg", contentDisposition: 'attachment; filename="' + name + '"' },
+      customMetadata: { form: kind, email, consent: fields.rights ? new Date().toISOString() : "" },
+    });
+    sub.file = { key, name: String(file.name || name).slice(0, 120), size: file.size };
+  }
+  const list = await kvJson(env, "form:subs", []);
+  list.unshift(sub);
+  await kvPut(env, "form:subs", JSON.stringify(list.slice(0, 500)));
+  const label = FORM_LABELS[kind] || "Website form (" + kind + ")";
+  const who = fields.artist || fields.name || fields.host || fields.biz || fields.org || email || "someone";
+  const base = origin(env, request);
+  const lines = Object.entries(fields).map(([k, v]) => k + ": " + v);
+  if (sub.file) lines.push("", "Song file: " + sub.file.name + " (" + (sub.file.size / 1e6).toFixed(1) + " MB)", "Download (sign in to the control panel first): " + base + "/m/" + sub.file.key.split("/").map(encodeURIComponent).join("/"));
+  lines.push("", "All website submissions: " + base + "/#forms", "Reply to this email to answer " + (email ? email : "them") + ".");
+  sub.emailed = await emailStation(env, label + ": " + who, label + " from the Resofrik FM website\n\n" + lines.join("\n"), email);
+  if (!sub.emailed) await notify(env, "📮 " + label + " from " + who + ". See the control panel → Website forms.");
+  return json({ ok: true, message: "Thank you! It reached our team." }, 200, CORS);
+}
+function formCard(x) {
+  const fx = x.fields || {};
+  const href = (k) => "/m/" + k.split("/").map(encodeURIComponent).join("/");
+  const rows = Object.entries(fx).map(([k, v]) => "<tr><td class='small' style='padding-right:10px;vertical-align:top'><b>" + esc(k) + "</b></td><td>" + (/^https?:\/\/\S+$/.test(v) ? "<a href='" + esc(v) + "' target='_blank' rel='noopener'>" + esc(v) + "</a>" : esc(v).replace(/\n/g, "<br>")) + "</td></tr>").join("");
+  const file = x.file ? "<p>🎵 <a href='" + href(x.file.key) + "' download>" + esc(x.file.name) + "</a> <span class='small'>(" + (x.file.size / 1e6).toFixed(1) + " MB)</span></p><audio controls preload='none' src='" + href(x.file.key) + "'></audio>" : "";
+  const who = fx.artist || fx.name || fx.host || fx.biz || fx.org || fx.email || "";
+  return "<details class='post'><summary>" + (x.status === "new" ? "<span class='pill warn'>new</span> " : "") + "<b>" + esc(FORM_LABELS[x.kind] || x.kind) + "</b> · " + esc(who) + " <span class='small'>(" + new Date(x.created).toISOString().slice(0, 16).replace("T", " ") + " UTC" + (x.emailed ? ", emailed" : "") + ")</span></summary><table>" + rows + "</table>" + file +
+    "<form method='post' action='/action'><input type='hidden' name='anchor' value='forms'><input type='hidden' name='id' value='" + esc(x.id) + "'><p>" + (x.status === "new" ? "<button name='do' value='form_done'>Mark as handled</button> " : "") + "<button name='do' value='form_delete' onclick=\"return confirm('Delete this submission" + (x.file ? " and its song file" : "") + " for good?')\">Delete</button></p></form></details>";
+}
+
 async function podcastSubmit(request, env) {
   let f;
   try {
@@ -2513,6 +2606,7 @@ async function handlePublic(request, env, url) {
     const back = f.get("back");
     return redirect(back && /^https:\/\//.test(back) ? back : "/links?msg=" + encodeURIComponent("You're on the list. Welcome to the rare breed!"));
   }
+  if (p === "/api/public/form" && request.method === "POST") return formSubmit(request, env);
   if (p === "/api/public/podcast" && request.method === "POST") return podcastSubmit(request, env);
   if (p === "/api/public/announce" && request.method === "POST") {
     const f = await request.formData();
@@ -2568,7 +2662,7 @@ async function handleHttp(request, env, ctx) {
   const url = new URL(request.url);
   const p = url.pathname;
   if (p === "/health") return json({ ok: true, version: VERSION, lastTick: Number((await kvGet(env, "status:lastTick")) || 0) || null });
-  if (p.startsWith("/m/photos-pending/") && env.ADMIN_PASSWORD && getCookie(request, "rp") !== (await sessionToken(env))) return new Response("not found", { status: 404 });
+  if ((p.startsWith("/m/photos-pending/") || p.startsWith("/m/submissions/")) && env.ADMIN_PASSWORD && getCookie(request, "rp") !== (await sessionToken(env))) return new Response("not found", { status: 404 });
   if (p.startsWith("/m/")) return serveMedia(request, env, decodeURIComponent(p.slice(3)));
   if (p.startsWith("/go/")) {
     const [, , postId, platform] = p.split("/");
@@ -2731,6 +2825,18 @@ async function handleAction(request, env) {
       await env.MEDIA.put(key, f, { httpMetadata: { contentType: f.type || "audio/mpeg" } });
     }
     return back(`Added ${files.length} track${files.length === 1 ? "" : "s"} to ${genre}.`);
+  }
+  if (act === "form_done" || act === "form_delete") {
+    const id = String(form.get("id") || "");
+    const list = await kvJson(env, "form:subs", []);
+    const i = list.findIndex((x) => x.id === id);
+    if (i < 0) return back("That submission is gone already.");
+    if (act === "form_delete") {
+      if (list[i].file && env.MEDIA) await env.MEDIA.delete(list[i].file.key);
+      list.splice(i, 1);
+    } else list[i].status = "done";
+    await kvPut(env, "form:subs", JSON.stringify(list));
+    return back(act === "form_delete" ? "Submission deleted." : "Marked as handled.");
   }
   if (act === "podcast_save" || act === "podcast_delete") {
     const id = String(form.get("id") || "");
@@ -3004,6 +3110,8 @@ async function dashboard(env, url, request) {
   const episodes = await loadEpisodes(env);
   const podcastSubs = await kvJson(env, "podcast:subs", []);
   const podNew = podcastSubs.filter((x) => x.status === "new").length;
+  const formSubs = await kvJson(env, "form:subs", []);
+  const formNew = formSubs.filter((x) => x.status === "new").length;
   const storyBank = await kvJson(env, "stories:left", null);
   const storiesUp = await queryPosts(env, "WHERE kind = 'story' AND when_ms >= ? AND status IN ('scheduled','approved','needs_review','processing') ORDER BY when_ms LIMIT 6", now);
 
@@ -3056,7 +3164,7 @@ ${p.status === "skipped" ? `<button class="ghost" name="do" value="restore">Put 
   const maxClicks = Math.max(1, ...stats.clicks.map((c) => c.n || 0));
   const body = `
 <header><b>${esc(settings.station.name)} Autopilot</b><span class="tag">${esc(settings.station.slogan)}</span><span class="pill ${settings.paused ? "bad" : "ok"}">${settings.paused ? "Paused" : "Running"}</span>
-<nav><a href="#queue">Queue</a><a href="#studio">Studio</a><a href="#photos">Photos</a><a href="#podcasts">Podcasts${podNew ? ` (${podNew})` : ""}</a><a href="#series">Series</a><a href="#community">Community</a><a href="#inbox">Inbox${inbox.length ? ` (${inbox.length})` : ""}</a><a href="#results">Results</a><a href="#conn">Connections</a><a href="#settings">Settings</a><a href="/links" target="_blank">Link page ↗</a><a href="/logout">Sign out</a></nav></header>
+<nav><a href="#queue">Queue</a><a href="#studio">Studio</a><a href="#photos">Photos</a><a href="#forms">Website forms${formNew ? ` (${formNew})` : ""}</a><a href="#podcasts">Podcasts${podNew ? ` (${podNew})` : ""}</a><a href="#series">Series</a><a href="#community">Community</a><a href="#inbox">Inbox${inbox.length ? ` (${inbox.length})` : ""}</a><a href="#results">Results</a><a href="#conn">Connections</a><a href="#settings">Settings</a><a href="/links" target="_blank">Link page ↗</a><a href="/logout">Sign out</a></nav></header>
 <main>${msg ? `<div class="msg">${esc(msg)}</div>` : ""}
 <section><h2>At a glance</h2><div class="grid3">
 <div class="stat"><b>${upcoming.filter((p) => p.status !== "skipped").length}</b>posts queued</div><div class="stat"><b>${stats.published}</b>posted this week</div><div class="stat"><b>${stats.totalClicks}</b>link clicks this week</div>
@@ -3096,6 +3204,11 @@ ${Object.entries(PHOTO_TAGS).map(([t, label]) => { const list = photos.filter((p
 <section id="podcasts"><h2>Podcasts for the schedule (${podcastSubs.length}${podNew ? `, ${podNew} new` : ""})</h2>
 <p class="small">Podcasters apply at <a href="${esc(settings.station.website)}/submit/#podcast" target="_blank">${esc(settings.station.website.replace(/^https?:\/\//, ""))}/submit/#podcast</a>. Share that link in your outreach. The panel reads each show's feed for you. Before approving, check: fits the mission, sounds good, publishes reliably (8 to 10+ episodes, still releasing), fits a 30 or 60 minute slot, no commercial songs played, credible host. Approving here doesn't air anything by itself: add approved shows to the schedule in AzuraCast, then to <b>schedule</b> in Settings.</p>
 ${["new", "contacted", "approved", "declined"].map((st) => { const l = podcastSubs.filter((x) => x.status === st); return l.length ? `<h3>${{ new: "New", contacted: "Talking to them", approved: "Approved", declined: "Not a fit" }[st]} (${l.length})</h3>${l.map(podcastCard).join("")}` : ""; }).join("") || `<p class="small">No submissions yet.</p>`}
+</section>
+
+<section id="forms"><h2>Website forms (${formSubs.length}${formNew ? `, ${formNew} new` : ""})</h2>
+<p class="small">Music submissions, live questions, contact messages and other forms from resofrikfm.com. Each one is also emailed to the station. Song files stay private: only you can play or download them while signed in.</p>
+${formSubs.length ? formSubs.slice(0, 100).map(formCard).join("") : `<p class="small">No submissions yet.</p>`}
 </section>
 
 <section id="series"><h2>Original series: episodes (${episodes.length})</h2>
