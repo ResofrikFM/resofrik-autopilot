@@ -2302,6 +2302,33 @@ async function countClick(env, postId, platform) {
   await env.DB.prepare("INSERT INTO clicks (day, post_id, platform, n) VALUES (?, ?, ?, 1) ON CONFLICT(day, post_id, platform) DO UPDATE SET n = n + 1").bind(day, postId.slice(0, 40), platform.slice(0, 20)).run();
 }
 
+// ---------------------------------------------------------------------------
+// Share links: resofrikfm.com/w/<show>/<where> (website _redirects sends /w/* here).
+// <where> is any short label (guest, wa-family, fb-clevelandpoets...). Each click is
+// counted in the clicks table as post_id "w:<show>", platform "<where>", then redirected.
+// ---------------------------------------------------------------------------
+const SHARE_LINKS = {
+  mamali: "https://youtu.be/bSAH9mOg32U",
+  jeweled: "https://youtu.be/TpWftoT4Au8",
+  nusacc: "https://youtu.be/WnIkpZPpv2k",
+  live: "https://resofrikfm.com/live",
+  listen: "https://resofrikfm.com/",
+};
+async function handleShare(env, p) {
+  const [, , show = "", where = "direct"] = p.split("/");
+  const key = decodeURIComponent(show).toLowerCase();
+  const extra = await kvJson(env, "sharelinks", {});
+  const target = extra[key] || SHARE_LINKS[key];
+  if (!target) return Response.redirect("https://resofrikfm.com/", 302);
+  const src = decodeURIComponent(where).toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 20) || "direct";
+  await countClick(env, "w:" + key, src);
+  return Response.redirect(target, 302);
+}
+async function shareStats(env, days) {
+  const sinceDay = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+  return (await env.DB.prepare("SELECT post_id, platform, SUM(n) AS n FROM clicks WHERE day >= ? AND post_id LIKE 'w:%' GROUP BY post_id, platform ORDER BY n DESC").bind(sinceDay).all()).results || [];
+}
+
 async function handleGo(env, settings, postId, platform) {
   const post = postId === "links" ? null : await getPost(env, postId);
   let target = post ? post.link || settings.station.listenUrl : settings.station.listenUrl;
@@ -2665,6 +2692,7 @@ async function handleHttp(request, env, ctx) {
   if (p === "/health") return json({ ok: true, version: VERSION, lastTick: Number((await kvGet(env, "status:lastTick")) || 0) || null });
   if ((p.startsWith("/m/photos-pending/") || p.startsWith("/m/submissions/")) && env.ADMIN_PASSWORD && getCookie(request, "rp") !== (await sessionToken(env))) return new Response("not found", { status: 404 });
   if (p.startsWith("/m/")) return serveMedia(request, env, decodeURIComponent(p.slice(3)));
+  if (p.startsWith("/w/")) return handleShare(env, p);
   if (p.startsWith("/go/")) {
     const [, , postId, platform] = p.split("/");
     return handleGo(env, await loadSettings(env), postId || "links", platform || "web");
@@ -3113,6 +3141,7 @@ async function dashboard(env, url, request) {
   const podNew = podcastSubs.filter((x) => x.status === "new").length;
   const formSubs = await kvJson(env, "form:subs", []);
   const formNew = formSubs.filter((x) => x.status === "new").length;
+  const shareRows = await shareStats(env, 30);
   const storyBank = await kvJson(env, "stories:left", null);
   const storiesUp = await queryPosts(env, "WHERE kind = 'story' AND when_ms >= ? AND status IN ('scheduled','approved','needs_review','processing') ORDER BY when_ms LIMIT 6", now);
 
@@ -3165,7 +3194,7 @@ ${p.status === "skipped" ? `<button class="ghost" name="do" value="restore">Put 
   const maxClicks = Math.max(1, ...stats.clicks.map((c) => c.n || 0));
   const body = `
 <header><b>${esc(settings.station.name)} Autopilot</b><span class="tag">${esc(settings.station.slogan)}</span><span class="pill ${settings.paused ? "bad" : "ok"}">${settings.paused ? "Paused" : "Running"}</span>
-<nav><a href="#queue">Queue</a><a href="#studio">Studio</a><a href="#photos">Photos</a><a href="#forms">Website forms${formNew ? ` (${formNew})` : ""}</a><a href="#podcasts">Podcasts${podNew ? ` (${podNew})` : ""}</a><a href="#series">Series</a><a href="#community">Community</a><a href="#inbox">Inbox${inbox.length ? ` (${inbox.length})` : ""}</a><a href="#results">Results</a><a href="#conn">Connections</a><a href="#settings">Settings</a><a href="/links" target="_blank">Link page ↗</a><a href="/logout">Sign out</a></nav></header>
+<nav><a href="#queue">Queue</a><a href="#studio">Studio</a><a href="#photos">Photos</a><a href="#share">Share links</a><a href="#forms">Website forms${formNew ? ` (${formNew})` : ""}</a><a href="#podcasts">Podcasts${podNew ? ` (${podNew})` : ""}</a><a href="#series">Series</a><a href="#community">Community</a><a href="#inbox">Inbox${inbox.length ? ` (${inbox.length})` : ""}</a><a href="#results">Results</a><a href="#conn">Connections</a><a href="#settings">Settings</a><a href="/links" target="_blank">Link page ↗</a><a href="/logout">Sign out</a></nav></header>
 <main>${msg ? `<div class="msg">${esc(msg)}</div>` : ""}
 <section><h2>At a glance</h2><div class="grid3">
 <div class="stat"><b>${upcoming.filter((p) => p.status !== "skipped").length}</b>posts queued</div><div class="stat"><b>${stats.published}</b>posted this week</div><div class="stat"><b>${stats.totalClicks}</b>link clicks this week</div>
@@ -3205,6 +3234,11 @@ ${Object.entries(PHOTO_TAGS).map(([t, label]) => { const list = photos.filter((p
 <section id="podcasts"><h2>Podcasts for the schedule (${podcastSubs.length}${podNew ? `, ${podNew} new` : ""})</h2>
 <p class="small">Podcasters apply at <a href="${esc(settings.station.website)}/submit/#podcast" target="_blank">${esc(settings.station.website.replace(/^https?:\/\//, ""))}/submit/#podcast</a>. Share that link in your outreach. The panel reads each show's feed for you. Before approving, check: fits the mission, sounds good, publishes reliably (8 to 10+ episodes, still releasing), fits a 30 or 60 minute slot, no commercial songs played, credible host. Approving here doesn't air anything by itself: add approved shows to the schedule in AzuraCast, then to <b>schedule</b> in Settings.</p>
 ${["new", "contacted", "approved", "declined"].map((st) => { const l = podcastSubs.filter((x) => x.status === st); return l.length ? `<h3>${{ new: "New", contacted: "Talking to them", approved: "Approved", declined: "Not a fit" }[st]} (${l.length})</h3>${l.map(podcastCard).join("")}` : ""; }).join("") || `<p class="small">No submissions yet.</p>`}
+</section>
+
+<section id="share"><h2>Share links (last 30 days)</h2>
+<p class="small">Clicks on resofrikfm.com/w/&lt;show&gt;/&lt;where&gt; links. Shows: ${Object.keys(SHARE_LINKS).join(", ")}. Use any short label for &lt;where&gt; (guest, wa-family, fb-clevelandpoets) to see which person or group sends viewers.</p>
+${shareRows.length ? `<table><tr><th>Show</th><th>From</th><th>Clicks</th></tr>${shareRows.map((r) => `<tr><td>${esc(r.post_id.slice(2))}</td><td>${esc(r.platform)}</td><td>${r.n}</td></tr>`).join("")}</table>` : `<p class="small">No clicks yet.</p>`}
 </section>
 
 <section id="forms"><h2>Website forms (${formSubs.length}${formNew ? `, ${formNew} new` : ""})</h2>
